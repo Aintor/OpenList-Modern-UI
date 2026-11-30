@@ -142,6 +142,7 @@ interface TransferState {
 let isProcessingUpload = false
 let isProcessingDownload = false
 let isProcessingPackage = false
+const activeUploadExecutions = new Map<string, AbortController>()
 
 function getSafeSubFileId(index: number, path: string): string {
   let hash = 0
@@ -298,14 +299,7 @@ export const useTransferStore = create<TransferState>()(
 
       pauseTask: (id) => {
         const task = get().tasks.find((t) => t.id === id)
-        if (task) {
-          if (task.cancelSource) {
-            task.cancelSource.cancel('Paused by user')
-          }
-          if (task.abortController) {
-            task.abortController.abort()
-          }
-        }
+        if (!task || ['success', 'error', 'canceled', 'paused'].includes(task.status)) return
 
         set((state) => ({
           tasks: state.tasks.map((t) =>
@@ -313,7 +307,7 @@ export const useTransferStore = create<TransferState>()(
               ? {
                   ...t,
                   status: 'paused',
-                  phase: t.type === 'package' ? 'paused' : t.phase,
+                  phase: t.type === 'package' || t.type === 'upload' ? 'paused' : t.phase,
                   speed: 0,
                   subFiles: t.subFiles?.map((sf) =>
                     sf.status === 'downloading' ? { ...sf, status: 'pending' } : sf
@@ -323,6 +317,9 @@ export const useTransferStore = create<TransferState>()(
           ),
         }))
 
+        task.cancelSource?.cancel('Paused by user')
+        task.abortController?.abort()
+
         processUploadQueue()
         processDownloadQueue()
         processPackageQueue()
@@ -330,7 +327,7 @@ export const useTransferStore = create<TransferState>()(
 
       resumeTask: (id) => {
         const task = get().tasks.find((t) => t.id === id)
-        if (!task) return
+        if (!task || !['paused', 'error', 'canceled'].includes(task.status)) return
 
         set((state) => ({
           tasks: state.tasks.map((t) =>
@@ -338,7 +335,8 @@ export const useTransferStore = create<TransferState>()(
               ? {
                   ...t,
                   status: 'pending',
-                  phase: t.type === 'package' ? (t.subFiles && t.subFiles.length > 0 ? 'downloading' : 'scanning') : t.phase,
+                  phase: t.type === 'upload' ? 'uploading' : t.type === 'package' ? (t.subFiles && t.subFiles.length > 0 ? 'downloading' : 'scanning') : t.phase,
+                  ...(t.type === 'upload' ? { abortController: undefined, cancelSource: undefined } : {}),
                   speed: 0,
                   error: undefined,
                 }
@@ -356,6 +354,8 @@ export const useTransferStore = create<TransferState>()(
           (t) =>
             t.status === 'downloading' ||
             t.status === 'uploading' ||
+            t.status === 'backending' ||
+            t.status === 'hashing' ||
             t.status === 'processing' ||
             t.status === 'pending'
         )
@@ -390,14 +390,7 @@ export const useTransferStore = create<TransferState>()(
 
       cancelTask: (id) => {
         const task = get().tasks.find((t) => t.id === id)
-        if (task) {
-          if (task.cancelSource) {
-            task.cancelSource.cancel('User cancelled')
-          }
-          if (task.abortController) {
-            task.abortController.abort()
-          }
-        }
+        if (!task || task.status === 'success' || task.status === 'canceled') return
 
         set((state) => ({
           tasks: state.tasks.map((t) =>
@@ -414,6 +407,9 @@ export const useTransferStore = create<TransferState>()(
               : t
           ),
         }))
+
+        task.cancelSource?.cancel('User cancelled')
+        task.abortController?.abort()
 
         processUploadQueue()
         processDownloadQueue()
@@ -521,7 +517,7 @@ export const useTransferStore = create<TransferState>()(
 
       rebindTaskFile: (taskId: string, file: File) => {
         const task = get().tasks.find((t) => t.id === taskId)
-        if (!task || task.type !== 'upload') return false
+        if (!task || task.type !== 'upload' || task.file || task.status === 'success' || activeUploadExecutions.has(taskId)) return false
 
         set((state) => ({
           tasks: state.tasks.map((t) =>
@@ -1178,22 +1174,18 @@ async function processUploadQueue() {
 
   try {
     const store = useTransferStore.getState()
-    const activeUploads = store.tasks.filter(
-      (t) => t.type === 'upload' && (t.status === 'uploading' || t.status === 'processing')
-    )
-
-    const maxUploadSlots =
-      store.maxConcurrency ||
-      parseInt(useSettingsStore.getState().getSetting('upload_task_threads_num', '5'), 10) ||
-      5
-    const availableSlots = maxUploadSlots - activeUploads.length
+    const maxUploadSlots = Math.max(1, parseInt(
+      useSettingsStore.getState().getSetting('upload_task_threads_num', String(store.maxConcurrency || 5)),
+      10
+    ) || 5)
+    const availableSlots = maxUploadSlots - activeUploadExecutions.size
     if (availableSlots <= 0) {
       isProcessingUpload = false
       return
     }
 
     const pendingTasks = store.tasks.filter(
-      (t) => t.type === 'upload' && t.status === 'pending'
+      (t) => t.type === 'upload' && t.status === 'pending' && !activeUploadExecutions.has(t.id)
     ).slice(0, availableSlots)
 
     if (pendingTasks.length === 0) {
@@ -1211,6 +1203,9 @@ async function processUploadQueue() {
 }
 
 async function executeUploadTask(task: TransferTask) {
+  const currentTask = useTransferStore.getState().tasks.find((t) => t.id === task.id)
+  if (!currentTask || currentTask.status !== 'pending' || activeUploadExecutions.has(task.id)) return
+
   if (!task.file) {
     useTransferStore.setState((state) => ({
       tasks: state.tasks.map((t) =>
@@ -1225,10 +1220,20 @@ async function executeUploadTask(task: TransferTask) {
           : t
       ),
     }))
+    queueMicrotask(processUploadQueue)
     return
   }
 
   const abortController = new AbortController()
+  activeUploadExecutions.set(task.id, abortController)
+
+  const updateCurrentTask = (update: (current: TransferTask) => TransferTask) => {
+    useTransferStore.setState((state) => ({
+      tasks: state.tasks.map((t) =>
+        t.id === task.id && t.abortController === abortController ? update(t) : t
+      ),
+    }))
+  }
 
   useTransferStore.setState((state) => ({
     tasks: state.tasks.map((t) =>
@@ -1242,6 +1247,10 @@ async function executeUploadTask(task: TransferTask) {
     const transferStore = useTransferStore.getState()
     const settingsStore = useSettingsStore.getState()
     const overwrite = transferStore.overwritePolicy !== 'skip'
+    const chunkThreads = parseInt(
+      settingsStore.getSetting('client_upload_threads_num', String(transferStore.uploadChunkThreads || 5)),
+      10
+    ) || 5
     const directFallbackMinSizeMB =
       parseInt(settingsStore.getSetting('direct_fallback_min_size', '5'), 10) || 5
     const directFallbackMinSpeedKB =
@@ -1254,48 +1263,44 @@ async function executeUploadTask(task: TransferTask) {
       file: task.file,
       password: task.password,
       overwrite,
+      chunkThreads,
       directFallbackMinSizeMB,
       directFallbackMinSpeedKB,
       directFallbackDurationSec,
       signal: abortController.signal,
       onProgress: (p) => {
-        useTransferStore.setState((state) => ({
-          tasks: state.tasks.map((t) =>
-            t.id === task.id
-              ? {
-                  ...t,
-                  progress: p.progress !== undefined ? p.progress : t.progress,
-                  loaded: p.loaded !== undefined ? p.loaded : t.loaded,
-                  speed: p.speed !== undefined ? p.speed : t.speed,
-                  status:
-                    p.status === 'success'
-                      ? 'success'
-                      : t.status === 'paused'
-                      ? 'paused'
-                      : (p.status as TransferStatus) || t.status,
-                  phase: (p.status as any) || t.phase,
-                  uploadEngine: p.engine || t.uploadEngine,
-                }
-              : t
-          ),
-        }))
+        if (abortController.signal.aborted) return
+        updateCurrentTask((t) =>
+          t.status === 'paused' || t.status === 'canceled'
+            ? t
+            : {
+                ...t,
+                progress: p.progress !== undefined ? p.progress : t.progress,
+                loaded: p.loaded !== undefined ? p.loaded : t.loaded,
+                speed: p.speed !== undefined ? p.speed : t.speed,
+                status: (p.status as TransferStatus) || t.status,
+                phase: (p.status as TransferTask['phase']) || t.phase,
+                uploadEngine: p.engine || t.uploadEngine,
+              }
+        )
       },
     })
 
-    useTransferStore.setState((state) => ({
-      tasks: state.tasks.map((t) =>
-        t.id === task.id
-          ? {
-              ...t,
-              status: 'success',
-              phase: 'success',
-              progress: 100,
-              loaded: task.file?.size || t.size,
-              speed: 0,
-            }
-          : t
-      ),
-    }))
+    if (abortController.signal.aborted) return
+    let completed = false
+    updateCurrentTask((t) => {
+      if (t.status === 'paused' || t.status === 'canceled') return t
+      completed = true
+      return {
+        ...t,
+        status: 'success',
+        phase: 'success',
+        progress: 100,
+        loaded: task.file?.size || t.size,
+        speed: 0,
+      }
+    })
+    if (!completed) return
 
     // Silently refresh file list if user is viewing target directory
     const objStore = useObjStore.getState()
@@ -1307,58 +1312,45 @@ async function executeUploadTask(task: TransferTask) {
       objStore.fetchPath(objStore.currentPath, objStore.password, true, false, objStore.page, true)
     }
   } catch (err: any) {
+    if (abortController.signal.aborted || err?.message === 'Upload canceled') {
+      updateCurrentTask((t) => ({
+        ...t,
+        status: t.status === 'paused' ? 'paused' : 'canceled',
+        phase: t.status === 'paused' ? 'paused' : 'canceled',
+        speed: 0,
+      }))
+      return
+    }
+
     const isFileExists =
       err?.message === 'file exists' ||
       err?.response?.data?.message === 'file exists' ||
       err?.message?.includes('file exists')
     if (isFileExists && useTransferStore.getState().overwritePolicy === 'skip') {
-      useTransferStore.setState((state) => ({
-        tasks: state.tasks.map((t) =>
-          t.id === task.id
-            ? {
-                ...t,
-                status: 'success',
-                phase: 'success',
-                progress: 100,
-                loaded: task.file?.size || t.size,
-                speed: 0,
-                error: undefined,
-              }
-            : t
-        ),
+      updateCurrentTask((t) => ({
+        ...t,
+        status: 'success',
+        phase: 'success',
+        progress: 100,
+        loaded: task.file?.size || t.size,
+        speed: 0,
+        error: undefined,
       }))
       return
     }
 
-    if (abortController.signal.aborted || err?.message === 'Upload canceled') {
-      useTransferStore.setState((state) => ({
-        tasks: state.tasks.map((t) =>
-          t.id === task.id
-            ? {
-                ...t,
-                status: t.status === 'paused' ? 'paused' : 'canceled',
-                phase: t.status === 'paused' ? 'paused' : 'canceled',
-                speed: 0,
-              }
-            : t
-        ),
-      }))
-    } else {
-      useTransferStore.setState((state) => ({
-        tasks: state.tasks.map((t) =>
-          t.id === task.id
-            ? {
-                ...t,
-                status: 'error',
-                phase: 'error',
-                speed: 0,
-                error: err.response?.data?.message || err.message || 'Upload failed',
-              }
-            : t
-        ),
-      }))
-    }
+    updateCurrentTask((t) => ({
+      ...t,
+      status: 'error',
+      phase: 'error',
+      speed: 0,
+      error: err.response?.data?.message || err.message || 'Upload failed',
+    }))
   } finally {
+    if (activeUploadExecutions.get(task.id) === abortController) {
+      activeUploadExecutions.delete(task.id)
+    }
+    updateCurrentTask((t) => ({ ...t, abortController: undefined }))
     processUploadQueue()
   }
 }

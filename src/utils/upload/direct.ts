@@ -16,6 +16,7 @@ export const directUpload = async (options: UploadOptions): Promise<void> => {
     overwrite = true,
     signal,
     onProgress,
+    chunkThreads = 5,
     directFallbackMinSizeMB = 5,
     directFallbackMinSpeedKB = 100,
     directFallbackDurationSec = 5,
@@ -56,7 +57,12 @@ export const directUpload = async (options: UploadOptions): Promise<void> => {
     throw new Error('Direct upload URL is missing')
   }
 
-  if (signal?.aborted) throw new Error('Upload canceled')
+  if (signal?.aborted) {
+    if (uploadInfo.upload_id) {
+      await abortMultipartUploadOnServer(dirPath, fileName, uploadInfo.upload_id, controlHeaders)
+    }
+    throw new Error('Upload canceled')
+  }
 
   onProgress?.({ status: 'uploading', engine: 'direct', progress: 0, loaded: 0, speed: 0 })
 
@@ -77,6 +83,7 @@ export const directUpload = async (options: UploadOptions): Promise<void> => {
       fileName,
       controlHeaders,
       uploadInfo,
+      chunkThreads,
       signal,
       onProgress,
       directFallbackMinSizeMB,
@@ -84,6 +91,7 @@ export const directUpload = async (options: UploadOptions): Promise<void> => {
       directFallbackDurationSec,
       enableCdnFallback: shouldEnableFallback,
     })
+    if (signal?.aborted) throw new Error('Upload canceled')
     onProgress?.({ progress: 100, loaded: file.size, speed: 0, status: 'success' })
     return
   }
@@ -164,7 +172,128 @@ export const directUpload = async (options: UploadOptions): Promise<void> => {
     }
   }
 
+  if (signal?.aborted) throw new Error('Upload canceled')
   onProgress?.({ progress: 100, loaded: file.size, speed: 0, status: 'success' })
+}
+
+interface UploadRequestParams {
+  body: Blob
+  uploadURL: string
+  method: string
+  headers?: Record<string, string>
+  signal?: AbortSignal
+  activeRequests?: Set<XMLHttpRequest>
+  handshakeTimeoutMs?: number
+  onProgress?: (loaded: number) => void
+}
+
+function sendUploadRequest(params: UploadRequestParams): Promise<XMLHttpRequest> {
+  const {
+    body, uploadURL, method, headers, signal, activeRequests,
+    handshakeTimeoutMs = 15000, onProgress,
+  } = params
+
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest()
+    let settled = false
+    let watchdogTimer: ReturnType<typeof setTimeout> | undefined
+
+    const cleanup = () => {
+      clearTimeout(watchdogTimer)
+      signal?.removeEventListener('abort', onSignalAbort)
+      xhr.upload.removeEventListener('progress', onUploadProgress)
+      xhr.removeEventListener('load', onLoad)
+      xhr.removeEventListener('error', onError)
+      xhr.removeEventListener('abort', onXhrAbort)
+      xhr.removeEventListener('timeout', onTimeout)
+      xhr.removeEventListener('loadend', onLoadEnd)
+      activeRequests?.delete(xhr)
+    }
+
+    const fail = (error: Error, abortRequest = true) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      if (abortRequest) {
+        try { xhr.abort() } catch (_) {}
+      }
+      reject(error)
+    }
+
+    const onSignalAbort = () => fail(new Error('Upload canceled'))
+    const onXhrAbort = () => fail(new Error('Upload canceled'), false)
+    const onError = () => fail(new Error('Direct upload network or CORS error'), false)
+    const onTimeout = () => fail(new Error('Direct upload timed out'), false)
+    const onLoadEnd = () => fail(new Error('Direct upload ended without a response'), false)
+    const onUploadProgress = (event: ProgressEvent) => {
+      if (settled || signal?.aborted) return
+      if (event.loaded > 0) clearTimeout(watchdogTimer)
+      try {
+        onProgress?.(Math.min(body.size, event.loaded))
+      } catch (error) {
+        fail(error instanceof Error ? error : new Error(String(error)))
+      }
+    }
+    const onLoad = () => {
+      if (settled) return
+      if (signal?.aborted) {
+        fail(new Error('Upload canceled'))
+      } else if (xhr.status >= 200 && xhr.status < 300) {
+        settled = true
+        cleanup()
+        resolve(xhr)
+      } else {
+        fail(new Error('Direct upload failed with status ' + xhr.status), false)
+      }
+    }
+
+    signal?.addEventListener('abort', onSignalAbort, { once: true })
+    xhr.upload.addEventListener('progress', onUploadProgress)
+    xhr.addEventListener('load', onLoad)
+    xhr.addEventListener('error', onError)
+    xhr.addEventListener('abort', onXhrAbort)
+    xhr.addEventListener('timeout', onTimeout)
+    xhr.addEventListener('loadend', onLoadEnd)
+    activeRequests?.add(xhr)
+
+    if (signal?.aborted) {
+      onSignalAbort()
+      return
+    }
+
+    try {
+      xhr.open(method, uploadURL)
+      if (headers) {
+        Object.entries(headers).forEach(([name, value]) => xhr.setRequestHeader(name, value))
+      }
+      watchdogTimer = setTimeout(() => {
+        fail(new DirectUploadSlowError('Direct upload handshake timeout'))
+      }, handshakeTimeoutMs)
+      xhr.send(body)
+    } catch (error) {
+      fail(error instanceof Error ? error : new Error(String(error)))
+    }
+  })
+}
+
+async function abortMultipartUploadOnServer(
+  dirPath: string,
+  fileName: string,
+  uploadId: string,
+  controlHeaders: Record<string, string>
+): Promise<void> {
+  try {
+    const resp = await r.post(
+      '/fs/abort_direct_upload',
+      { path: dirPath, file_name: fileName, upload_id: uploadId },
+      { headers: controlHeaders, timeout: 10000 }
+    )
+    if (resp?.code !== 200) {
+      throw new Error(resp?.message || 'Failed to abort multipart upload')
+    }
+  } catch (error) {
+    console.warn('[DirectUpload] Failed to abort multipart upload on server:', error)
+  }
 }
 
 interface SingleUploadParams {
@@ -182,127 +311,43 @@ interface SingleUploadParams {
 
 async function uploadSingle(params: SingleUploadParams): Promise<void> {
   const {
-    file,
-    uploadURL,
-    method,
-    headers,
-    signal,
-    onProgress,
-    directFallbackMinSizeMB,
-    directFallbackMinSpeedKB,
-    directFallbackDurationSec,
-    enableCdnFallback,
+    file, uploadURL, method, headers, signal, onProgress,
+    directFallbackMinSizeMB, directFallbackMinSpeedKB,
+    directFallbackDurationSec, enableCdnFallback,
   } = params
+  let lastLoaded = 0
+  let lastTime = Date.now()
+  const startTime = lastTime
+  let slowDuration = 0
+  let smoothedSpeed = 0
 
-  return new Promise((resolve, reject) => {
-    if (signal?.aborted) {
-      return reject(new Error('Upload canceled'))
-    }
-
-    const xhr = new XMLHttpRequest()
-    let lastLoaded = 0
-    let lastTime = Date.now()
-    const startTime = Date.now()
-    let slowCount = 0
-    let smoothedSpeed = 0
-
-    const onAbort = () => {
-      xhr.abort()
-      reject(new Error('Upload canceled'))
-    }
-
-    if (signal) {
-      signal.addEventListener('abort', onAbort)
-    }
-
-    const cleanup = () => {
-      if (signal) signal.removeEventListener('abort', onAbort)
-    }
-
-    // Connection watchdog: if 10s without any progress event
-    const watchdogTimer = setTimeout(() => {
-      if (lastLoaded === 0 && !signal?.aborted) {
-        cleanup()
-        xhr.abort()
-        reject(new DirectUploadSlowError('Direct upload handshake timeout'))
-      }
-    }, 10000)
-
-    xhr.upload.addEventListener('progress', (e) => {
-      if (e.lengthComputable && onProgress) {
-        clearTimeout(watchdogTimer)
-        const percent = Math.min(99, Math.round((e.loaded / e.total) * 100))
-        const now = Date.now()
-        const duration = (now - lastTime) / 1000
-
-        let currentSpeed = 0
-        if (duration >= 0.5) {
-          const instantSpeed = Math.max(0, (e.loaded - lastLoaded) / duration)
-          smoothedSpeed = smoothedSpeed > 0 ? smoothedSpeed * 0.7 + instantSpeed * 0.3 : instantSpeed
-          currentSpeed = instantSpeed
-          lastLoaded = e.loaded
-          lastTime = now
-
-          // Low-speed detection logic after 4s warmup
-          const elapsed = (now - startTime) / 1000
-          if (
-            enableCdnFallback &&
-            elapsed >= 4 &&
-            file.size >= directFallbackMinSizeMB * 1024 * 1024
-          ) {
-            const minSpeedBps = directFallbackMinSpeedKB * 1024
-            if (smoothedSpeed < minSpeedBps) {
-              slowCount += duration
-              if (slowCount >= directFallbackDurationSec) {
-                cleanup()
-                xhr.abort()
-                return reject(
-                  new DirectUploadSlowError(
-                    `Direct speed ${(smoothedSpeed / 1024).toFixed(1)} KB/s below threshold`
-                  )
-                )
-              }
-            } else {
-              slowCount = Math.max(0, slowCount - duration * 0.5)
-            }
+  await sendUploadRequest({
+    body: file, uploadURL, method, headers, signal, handshakeTimeoutMs: 10000,
+    onProgress: (loaded) => {
+      const now = Date.now()
+      const duration = (now - lastTime) / 1000
+      let speed = 0
+      if (duration >= 0.5) {
+        speed = Math.max(0, (loaded - lastLoaded) / duration)
+        smoothedSpeed = smoothedSpeed > 0 ? smoothedSpeed * 0.7 + speed * 0.3 : speed
+        lastLoaded = loaded
+        lastTime = now
+        if (enableCdnFallback && now - startTime >= 4000 &&
+            file.size >= directFallbackMinSizeMB * 1024 * 1024) {
+          slowDuration = smoothedSpeed < directFallbackMinSpeedKB * 1024
+            ? slowDuration + duration : Math.max(0, slowDuration - duration * 0.5)
+          if (slowDuration >= directFallbackDurationSec) {
+            throw new DirectUploadSlowError('Direct upload speed is below the fallback threshold')
           }
         }
-
-        const isBackending = e.loaded >= e.total
-        onProgress({
-          progress: percent,
-          loaded: e.loaded,
-          speed: currentSpeed > 0 ? currentSpeed : undefined,
-          status: isBackending ? 'backending' : 'uploading',
-        })
       }
-    })
-
-    xhr.addEventListener('load', () => {
-      cleanup()
-      clearTimeout(watchdogTimer)
-      if (xhr.status >= 200 && xhr.status < 300) {
-        resolve()
-      } else {
-        reject(new Error(`Direct upload failed with status ${xhr.status}`))
-      }
-    })
-
-    xhr.addEventListener('error', () => {
-      cleanup()
-      clearTimeout(watchdogTimer)
-      reject(new Error('Direct upload network or CORS error'))
-    })
-
-    xhr.open(method, uploadURL)
-
-    if (headers) {
-      Object.entries(headers).forEach(([k, v]) => {
-        xhr.setRequestHeader(k, v)
+      onProgress?.({
+        progress: file.size > 0 ? Math.min(99, Math.round(loaded / file.size * 100)) : 0,
+        loaded, speed: speed > 0 ? speed : undefined,
+        status: loaded >= file.size ? 'backending' : 'uploading',
+        engine: 'direct',
       })
-    }
-
-    xhr.send(file)
+    },
   })
 }
 
@@ -322,125 +367,53 @@ interface ChunkedUploadParams {
 
 async function uploadChunked(params: ChunkedUploadParams): Promise<void> {
   const {
-    file,
-    uploadURL,
-    chunkSize,
-    method,
-    headers,
-    signal,
-    onProgress,
-    directFallbackMinSizeMB,
-    directFallbackMinSpeedKB,
-    directFallbackDurationSec,
-    enableCdnFallback,
+    file, uploadURL, chunkSize, method, headers, signal, onProgress,
+    directFallbackMinSizeMB, directFallbackMinSpeedKB,
+    directFallbackDurationSec, enableCdnFallback,
   } = params
-
-  const totalChunks = Math.ceil(file.size / chunkSize)
   let uploadedBytes = 0
+  let lastLoaded = 0
   let lastTime = Date.now()
-  let lastLoadedSum = 0
-  const startTime = Date.now()
-  let slowCount = 0
+  const startTime = lastTime
+  let slowDuration = 0
   let smoothedSpeed = 0
 
-  for (let i = 0; i < totalChunks; i++) {
+  // Content-Range resumable endpoints may require offsets to arrive in order.
+  for (let start = 0; start < file.size; start += chunkSize) {
     if (signal?.aborted) throw new Error('Upload canceled')
-
-    const start = i * chunkSize
     const end = Math.min(start + chunkSize, file.size)
     const chunk = file.slice(start, end)
-
-    await new Promise<void>((resolve, reject) => {
-      const xhr = new XMLHttpRequest()
-
-      const onAbort = () => {
-        xhr.abort()
-        reject(new Error('Upload canceled'))
-      }
-
-      if (signal) {
-        signal.addEventListener('abort', onAbort)
-      }
-
-      const cleanup = () => {
-        if (signal) signal.removeEventListener('abort', onAbort)
-      }
-
-      xhr.upload.addEventListener('progress', (e) => {
-        if (e.lengthComputable && onProgress) {
-          const totalLoaded = uploadedBytes + e.loaded
-          const percent = Math.min(99, Math.round((totalLoaded / file.size) * 100))
-          const now = Date.now()
-          const duration = (now - lastTime) / 1000
-
-          let currentSpeed = 0
-          if (duration >= 0.5) {
-            const instantSpeed = Math.max(0, (totalLoaded - lastLoadedSum) / duration)
-            smoothedSpeed = smoothedSpeed > 0 ? smoothedSpeed * 0.7 + instantSpeed * 0.3 : instantSpeed
-            currentSpeed = instantSpeed
-            lastLoadedSum = totalLoaded
-            lastTime = now
-
-            // Low-speed detection
-            const elapsed = (now - startTime) / 1000
-            if (
-              enableCdnFallback &&
-              elapsed >= 4 &&
-              file.size >= directFallbackMinSizeMB * 1024 * 1024
-            ) {
-              const minSpeedBps = directFallbackMinSpeedKB * 1024
-              if (smoothedSpeed < minSpeedBps) {
-                slowCount += duration
-                if (slowCount >= directFallbackDurationSec) {
-                  cleanup()
-                  xhr.abort()
-                  return reject(
-                    new DirectUploadSlowError(
-                      `Direct chunk speed ${(smoothedSpeed / 1024).toFixed(1)} KB/s below threshold`
-                    )
-                  )
-                }
-              } else {
-                slowCount = Math.max(0, slowCount - duration * 0.5)
-              }
+    await sendUploadRequest({
+      body: chunk, uploadURL, method, signal,
+      headers: { ...headers, 'Content-Range': 'bytes ' + start + '-' + (end - 1) + '/' + file.size },
+      onProgress: (loaded) => {
+        const totalLoaded = uploadedBytes + loaded
+        const now = Date.now()
+        const duration = (now - lastTime) / 1000
+        let speed = 0
+        if (duration >= 0.5) {
+          speed = Math.max(0, (totalLoaded - lastLoaded) / duration)
+          smoothedSpeed = smoothedSpeed > 0 ? smoothedSpeed * 0.7 + speed * 0.3 : speed
+          lastLoaded = totalLoaded
+          lastTime = now
+          if (enableCdnFallback && now - startTime >= 4000 &&
+              file.size >= directFallbackMinSizeMB * 1024 * 1024) {
+            slowDuration = smoothedSpeed < directFallbackMinSpeedKB * 1024
+              ? slowDuration + duration : Math.max(0, slowDuration - duration * 0.5)
+            if (slowDuration >= directFallbackDurationSec) {
+              throw new DirectUploadSlowError('Direct upload speed is below the fallback threshold')
             }
           }
-
-          onProgress({
-            progress: percent,
-            loaded: totalLoaded,
-            speed: currentSpeed > 0 ? currentSpeed : undefined,
-            status: totalLoaded >= file.size ? 'backending' : 'uploading',
-          })
         }
-      })
-
-      xhr.addEventListener('load', () => {
-        cleanup()
-        if (xhr.status >= 200 && xhr.status < 300) {
-          uploadedBytes += chunk.size
-          resolve()
-        } else {
-          reject(new Error(`Direct chunk ${i + 1} failed with status ${xhr.status}`))
-        }
-      })
-
-      xhr.addEventListener('error', () => {
-        cleanup()
-        reject(new Error(`Direct chunk ${i + 1} network or CORS error`))
-      })
-
-      xhr.open(method, uploadURL)
-      xhr.setRequestHeader('Content-Range', `bytes ${start}-${end - 1}/${file.size}`)
-
-      if (headers) {
-        Object.entries(headers).forEach(([k, v]) => {
-          xhr.setRequestHeader(k, v)
+        onProgress?.({
+          progress: Math.min(99, Math.round(totalLoaded / file.size * 100)),
+          loaded: totalLoaded, speed: speed > 0 ? speed : undefined,
+          status: totalLoaded >= file.size ? 'backending' : 'uploading',
+          engine: 'direct',
         })
-      }
-
-      xhr.send(chunk)
+      },
     })
+    uploadedBytes += chunk.size
   }
 }
 
@@ -450,6 +423,7 @@ interface MultipartDirectUploadParams {
   fileName: string
   controlHeaders: Record<string, string>
   uploadInfo: HttpDirectUploadInfo
+  chunkThreads: number
   signal?: AbortSignal
   onProgress?: UploadOptions['onProgress']
   directFallbackMinSizeMB: number
@@ -460,248 +434,160 @@ interface MultipartDirectUploadParams {
 
 async function uploadMultipartDirect(params: MultipartDirectUploadParams): Promise<void> {
   const {
-    file,
-    dirPath,
-    fileName,
-    controlHeaders,
-    uploadInfo,
-    signal,
-    onProgress,
-    directFallbackMinSizeMB,
-    directFallbackMinSpeedKB,
-    directFallbackDurationSec,
-    enableCdnFallback,
+    file, dirPath, fileName, controlHeaders, uploadInfo, chunkThreads, signal, onProgress,
+    directFallbackMinSizeMB, directFallbackMinSpeedKB,
+    directFallbackDurationSec, enableCdnFallback,
   } = params
-
   const parts = uploadInfo.parts || []
   const uploadId = uploadInfo.upload_id || ''
   const chunkSize = uploadInfo.chunk_size || 10 * 1024 * 1024
-  const completedParts: DirectUploadPart[] = []
-
-  let uploadedBytes = 0
-  let lastTime = Date.now()
-  let lastLoadedSum = 0
-  const startTime = Date.now()
-  let slowCount = 0
-  let smoothedSpeed = 0
+  const controller = new AbortController()
+  const activeRequests = new Set<XMLHttpRequest>()
+  const completedParts = new Map<number, DirectUploadPart>()
+  const loadedByPart = new Map<number, number>()
+  const requestedThreads = Number.isFinite(chunkThreads) ? Math.floor(chunkThreads) : 5
+  const concurrency = Math.min(parts.length, Math.max(1, requestedThreads))
+  let nextPart = 0
+  let failure: Error | undefined
   let useFallbackChannel = false
+  let lastTime = Date.now()
+  let lastLoaded = 0
+  let speed = 0
 
-  const abortUploadOnServer = async () => {
-    try {
-      const resp = await r.post(
-        '/fs/abort_direct_upload',
-        {
-          path: dirPath,
-          file_name: fileName,
-          upload_id: uploadId,
-        },
-        { headers: controlHeaders }
-      )
-      if (resp?.code !== 200) {
-        throw new Error(resp?.message || 'Failed to abort multipart upload')
-      }
-    } catch (e) {
-      console.warn('[DirectUpload] Failed to abort multipart upload on server:', e)
+  const stop = (error: unknown) => {
+    if (!failure) failure = error instanceof Error ? error : new Error(String(error))
+    if (!controller.signal.aborted) controller.abort()
+    for (const xhr of Array.from(activeRequests)) xhr.abort()
+  }
+  const onAbort = () => stop(new Error('Upload canceled'))
+  const throwIfStopped = () => {
+    if (signal?.aborted) throw new Error('Upload canceled')
+    if (controller.signal.aborted) throw failure || new Error('Upload canceled')
+  }
+  const reportProgress = () => {
+    if (controller.signal.aborted || signal?.aborted) return
+    const loaded = Math.min(file.size, Array.from(loadedByPart.values()).reduce((sum, value) => sum + value, 0))
+    const now = Date.now()
+    const duration = (now - lastTime) / 1000
+    if (duration >= 0.4) {
+      speed = Math.max(0, (loaded - lastLoaded) / duration)
+      lastLoaded = loaded
+      lastTime = now
     }
+    onProgress?.({
+      progress: file.size > 0 ? Math.min(99, Math.round(loaded / file.size * 100)) : 0,
+      loaded, speed, status: 'uploading', engine: 'direct',
+    })
   }
 
-  for (let i = 0; i < parts.length; i++) {
-    if (signal?.aborted) {
-      await abortUploadOnServer()
-      throw new Error('Upload canceled')
-    }
+  signal?.addEventListener('abort', onAbort, { once: true })
+  if (signal?.aborted) onAbort()
 
-    const part = parts[i]
+  const uploadPart = async (part: NonNullable<HttpDirectUploadInfo['parts']>[number]) => {
     const start = (part.part_number - 1) * chunkSize
-    const end = Math.min(start + chunkSize, file.size)
-    const chunk = file.slice(start, end)
-
-    const uploadSingleChunk = (targetUrl: string, allowFallback: boolean): Promise<string> => {
-      return new Promise<string>((resolve, reject) => {
-        if (signal?.aborted) return reject(new Error('Upload canceled'))
-
-        const xhr = new XMLHttpRequest()
-        let partLastLoaded = 0
-
-        const onAbort = () => {
-          xhr.abort()
-          reject(new Error('Upload canceled'))
-        }
-
-        if (signal) {
-          signal.addEventListener('abort', onAbort)
-        }
-
-        const cleanup = () => {
-          if (signal) signal.removeEventListener('abort', onAbort)
-        }
-
-        // Connection watchdog: if 15s without any progress event
-        const watchdogTimer = setTimeout(() => {
-          if (partLastLoaded === 0 && !signal?.aborted) {
-            cleanup()
-            xhr.abort()
-            reject(new DirectUploadSlowError('Direct part upload handshake timeout'))
-          }
-        }, 15000)
-
-        xhr.upload.addEventListener('progress', (e) => {
-          if (e.lengthComputable && onProgress) {
-            clearTimeout(watchdogTimer)
-            const totalLoaded = uploadedBytes + e.loaded
-            const percent = Math.min(99, Math.round((totalLoaded / file.size) * 100))
-            const now = Date.now()
-            const duration = (now - lastTime) / 1000
-
-            let currentSpeed = 0
-            if (duration >= 0.5) {
-              const instantSpeed = Math.max(0, (totalLoaded - lastLoadedSum) / duration)
-              smoothedSpeed = smoothedSpeed > 0 ? smoothedSpeed * 0.7 + instantSpeed * 0.3 : instantSpeed
-              currentSpeed = instantSpeed
-              lastLoadedSum = totalLoaded
-              lastTime = now
-
-              // Speed watchdog check
-              const elapsed = (now - startTime) / 1000
-              if (
-                allowFallback &&
-                elapsed >= 4 &&
-                file.size >= directFallbackMinSizeMB * 1024 * 1024
-              ) {
-                const minSpeedBps = directFallbackMinSpeedKB * 1024
-                if (smoothedSpeed < minSpeedBps) {
-                  slowCount += duration
-                  if (slowCount >= directFallbackDurationSec) {
-                    cleanup()
-                    xhr.abort()
-                    return reject(
-                      new DirectUploadSlowError(
-                        `Direct part speed ${(smoothedSpeed / 1024).toFixed(1)} KB/s below threshold`
-                      )
-                    )
-                  }
-                } else {
-                  slowCount = Math.max(0, slowCount - duration * 0.5)
-                }
+    const chunk = file.slice(start, Math.min(start + chunkSize, file.size))
+    const attempt = async (uploadURL: string, allowFallback: boolean) => {
+      throwIfStopped()
+      loadedByPart.set(part.part_number, 0)
+      reportProgress()
+      let lastPartLoaded = 0
+      let lastPartTime = Date.now()
+      const startedAt = lastPartTime
+      let slowDuration = 0
+      let smoothedSpeed = 0
+      const xhr = await sendUploadRequest({
+        body: chunk, uploadURL, method: 'PUT', headers: uploadInfo.headers,
+        signal: controller.signal, activeRequests,
+        onProgress: (loaded) => {
+          if (controller.signal.aborted || signal?.aborted) return
+          loadedByPart.set(part.part_number, loaded)
+          const now = Date.now()
+          const duration = (now - lastPartTime) / 1000
+          if (duration >= 0.5) {
+            const partSpeed = Math.max(0, (loaded - lastPartLoaded) / duration)
+            smoothedSpeed = smoothedSpeed > 0 ? smoothedSpeed * 0.7 + partSpeed * 0.3 : partSpeed
+            lastPartLoaded = loaded
+            lastPartTime = now
+            if (allowFallback && now - startedAt >= 4000 &&
+                file.size >= directFallbackMinSizeMB * 1024 * 1024) {
+              slowDuration = smoothedSpeed < directFallbackMinSpeedKB * 1024
+                ? slowDuration + duration : Math.max(0, slowDuration - duration * 0.5)
+              if (slowDuration >= directFallbackDurationSec) {
+                throw new DirectUploadSlowError('Direct part upload speed is below the fallback threshold')
               }
             }
-
-            onProgress({
-              progress: percent,
-              loaded: totalLoaded,
-              speed: currentSpeed > 0 ? currentSpeed : undefined,
-              status: totalLoaded >= file.size ? 'backending' : 'uploading',
-              engine: 'direct',
-            })
           }
-        })
-
-        xhr.addEventListener('load', () => {
-          cleanup()
-          clearTimeout(watchdogTimer)
-          if (xhr.status >= 200 && xhr.status < 300) {
-            const rawEtag =
-              xhr.getResponseHeader('ETag') ||
-              xhr.getResponseHeader('etag') ||
-              xhr.getResponseHeader('Etag') ||
-              ''
-            const etag = rawEtag.replace(/"/g, '')
-            if (!etag) {
-              return reject(
-                new Error(
-                  `Direct chunk ${part.part_number} succeeded but ETag response header is missing. Please ensure Bucket CORS exposes ETag header.`
-                )
-              )
-            }
-            resolve(etag)
-          } else {
-            reject(new Error(`Direct chunk ${part.part_number} failed with status ${xhr.status}`))
-          }
-        })
-
-        xhr.addEventListener('error', () => {
-          cleanup()
-          clearTimeout(watchdogTimer)
-          reject(new Error(`Direct chunk ${part.part_number} network or CORS error`))
-        })
-
-        xhr.open('PUT', targetUrl)
-        if (uploadInfo.headers) {
-          Object.entries(uploadInfo.headers).forEach(([k, v]) => {
-            xhr.setRequestHeader(k, v)
-          })
-        }
-        xhr.send(chunk)
+          reportProgress()
+        },
       })
+      throwIfStopped()
+      const etag = (xhr.getResponseHeader('ETag') || '').replace(/"/g, '')
+      if (!etag) {
+        throw new Error('Direct chunk ' + part.part_number +
+          ' succeeded but ETag response header is missing. Please ensure Bucket CORS exposes ETag header.')
+      }
+      loadedByPart.set(part.part_number, chunk.size)
+      reportProgress()
+      return etag
     }
 
-    const currentUploadUrl =
-      useFallbackChannel && part.fallback_url ? part.fallback_url : part.upload_url
-
+    // This local flag allows every already-running origin part its own ESA retry.
+    const usingFallback = useFallbackChannel && Boolean(part.fallback_url)
+    let etag: string
     try {
-      const etag = await uploadSingleChunk(
-        currentUploadUrl,
-        enableCdnFallback && Boolean(part.fallback_url) && !useFallbackChannel
+      etag = await attempt(
+        usingFallback ? part.fallback_url! : part.upload_url,
+        enableCdnFallback && Boolean(part.fallback_url) && !usingFallback
       )
-      completedParts.push({ part_number: part.part_number, etag })
-      uploadedBytes += chunk.size
-    } catch (err: any) {
-      if (signal?.aborted) {
-        await abortUploadOnServer()
-        throw err
-      }
+    } catch (error) {
+      throwIfStopped()
+      if (usingFallback || !part.fallback_url) throw error
+      useFallbackChannel = true
+      etag = await attempt(part.fallback_url, false)
+    }
+    throwIfStopped()
+    completedParts.set(part.part_number, { part_number: part.part_number, etag })
+  }
 
-      // If failed or slow on primary channel, and fallback exists, switch to fallback URL (ESA edge)
-      if (!useFallbackChannel && part.fallback_url) {
-        console.info(
-          `[DirectUpload] Part ${part.part_number} direct upload encountered issue (${err.message}). Seamlessly switching to ESA edge upload`
-        )
-        useFallbackChannel = true
-        try {
-          const etag = await uploadSingleChunk(part.fallback_url, false)
-          completedParts.push({ part_number: part.part_number, etag })
-          uploadedBytes += chunk.size
-        } catch (fallbackErr: any) {
-          await abortUploadOnServer()
-          throw fallbackErr
-        }
-      } else {
-        await abortUploadOnServer()
-        throw err
+  const worker = async () => {
+    try {
+      while (nextPart < parts.length) {
+        throwIfStopped()
+        const part = parts[nextPart++]
+        await uploadPart(part)
       }
+    } catch (error) {
+      stop(error)
+      throw error
     }
   }
 
-  // All parts successfully uploaded to storage/edge!
-  onProgress?.({
-    status: 'backending',
-    engine: 'direct',
-    progress: 99,
-    loaded: file.size,
-    speed: 0,
-  })
-
-  // Complete multipart upload on backend
   try {
+    const results = await Promise.allSettled(Array.from({ length: concurrency }, () => worker()))
+    throwIfStopped()
+    const rejected = results.find((result) => result.status === 'rejected')
+    if (rejected?.status === 'rejected') throw rejected.reason
+    if (completedParts.size !== parts.length) throw new Error('Multipart upload did not finish all parts')
+
+    onProgress?.({ status: 'backending', engine: 'direct', progress: 99, loaded: file.size, speed: 0 })
+    throwIfStopped()
     const resp = await r.post(
       '/fs/complete_direct_upload',
       {
-        path: dirPath,
-        file_name: fileName,
-        upload_id: uploadId,
-        parts: completedParts,
+        path: dirPath, file_name: fileName, upload_id: uploadId,
+        parts: Array.from(completedParts.values()).sort((a, b) => a.part_number - b.part_number),
       },
-      { headers: controlHeaders, signal }
+      { headers: controlHeaders, signal: controller.signal }
     )
-    if (resp?.code !== 200) {
-      throw new Error(resp?.message || 'Failed to complete multipart upload')
-    }
-  } catch (completeErr: any) {
-    if (signal?.aborted) {
-      await abortUploadOnServer()
-      throw new Error('Upload canceled')
-    }
-    await abortUploadOnServer()
-    throw completeErr
+    throwIfStopped()
+    if (resp?.code !== 200) throw new Error(resp?.message || 'Failed to complete multipart upload')
+  } catch (error) {
+    // Stop PUT traffic before asking the backend to remove the upload session.
+    stop(error)
+    await abortMultipartUploadOnServer(dirPath, fileName, uploadId, controlHeaders)
+    if (signal?.aborted) throw new Error('Upload canceled')
+    throw failure || error
+  } finally {
+    signal?.removeEventListener('abort', onAbort)
   }
 }

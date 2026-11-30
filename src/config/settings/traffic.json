@@ -39,6 +39,13 @@
           "defaultValue": 5
         },
         {
+          "key": "client_upload_threads_num",
+          "type": "number",
+          "labelKey": "settings.client_upload_threads_num",
+          "helpKey": "settings.client_upload_threads_num-tips",
+          "defaultValue": 5
+        },
+        {
           "key": "client_download_threads_num",
           "type": "number",
           "labelKey": "settings.client_download_threads_num",
