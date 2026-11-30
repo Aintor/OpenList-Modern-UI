@@ -1241,39 +1241,19 @@ async function executeUploadTask(task: TransferTask) {
   try {
     const transferStore = useTransferStore.getState()
     const settingsStore = useSettingsStore.getState()
-    const objStore = useObjStore.getState()
-
-    const rapid =
-      transferStore.tryRapidUpload &&
-      settingsStore.getSettingBool('rapid_upload_enabled', true)
     const overwrite = transferStore.overwritePolicy !== 'skip'
-    const directUploadTools = objStore.direct_upload_tools || []
-    const multipartEnabled = settingsStore.getSettingBool('multipart_enabled', true)
-    const multipartChunkSizeMB =
-      parseInt(settingsStore.getSetting('multipart_chunk_size', '10'), 10) || 10
-    const enableCdnFallback = settingsStore.getSettingBool('enable_cdn_upload_fallback', false)
     const directFallbackMinSizeMB =
       parseInt(settingsStore.getSetting('direct_fallback_min_size', '5'), 10) || 5
     const directFallbackMinSpeedKB =
       parseInt(settingsStore.getSetting('direct_fallback_min_speed', '100'), 10) || 100
     const directFallbackDurationSec =
       parseInt(settingsStore.getSetting('direct_fallback_duration', '5'), 10) || 5
-    const chunkThreads =
-      transferStore.uploadChunkThreads ||
-      parseInt(settingsStore.getSetting('client_upload_threads_num', '5'), 10) ||
-      5
 
     await dispatchUpload({
       targetPath: task.targetPath || `/${task.name}`,
       file: task.file,
       password: task.password,
       overwrite,
-      rapid,
-      directUploadTools,
-      multipartEnabled,
-      multipartChunkSizeMB,
-      chunkThreads,
-      enableCdnFallback,
       directFallbackMinSizeMB,
       directFallbackMinSpeedKB,
       directFallbackDurationSec,
@@ -1318,6 +1298,7 @@ async function executeUploadTask(task: TransferTask) {
     }))
 
     // Silently refresh file list if user is viewing target directory
+    const objStore = useObjStore.getState()
     const currentPath = objStore.currentPath
     if (
       task.targetDir &&

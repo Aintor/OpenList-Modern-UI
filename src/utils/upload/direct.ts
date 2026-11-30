@@ -12,39 +12,51 @@ export const directUpload = async (options: UploadOptions): Promise<void> => {
   const {
     targetPath,
     file,
+    password = '',
     overwrite = true,
     signal,
     onProgress,
     directFallbackMinSizeMB = 5,
     directFallbackMinSpeedKB = 100,
     directFallbackDurationSec = 5,
-    enableCdnFallback = false,
   } = options
+
+  if (signal?.aborted) throw new Error('Upload canceled')
 
   // 1. Get direct upload info from backend
   const lastSlash = targetPath.lastIndexOf('/')
   const dirPath = lastSlash > 0 ? targetPath.slice(0, lastSlash) : '/'
+  const fileName = targetPath.slice(lastSlash + 1) || file.name
+  const controlHeaders = {
+    'File-Path': encodeURIComponent(targetPath),
+    Password: password,
+    Overwrite: overwrite.toString(),
+  }
 
-  const resp: any = await r.post(
+  const resp = await r.post<HttpDirectUploadInfo>(
     '/fs/get_direct_upload_info',
     {
       path: dirPath,
-      file_name: file.name,
+      file_name: fileName,
       file_size: file.size,
       tool: 'HttpDirect',
     },
     {
-      headers: {
-        Overwrite: overwrite.toString(),
-      },
+      headers: controlHeaders,
       signal,
     }
   )
 
-  const uploadInfo: HttpDirectUploadInfo = resp?.data
-  if (!uploadInfo || !uploadInfo.upload_url) {
-    throw new Error('HttpDirect upload not supported for this storage')
+  if (resp?.code !== 200) {
+    throw new Error(resp?.message || 'Failed to get direct upload information')
   }
+
+  const uploadInfo = resp.data
+  if (!uploadInfo?.upload_url) {
+    throw new Error('Direct upload URL is missing')
+  }
+
+  if (signal?.aborted) throw new Error('Upload canceled')
 
   onProgress?.({ status: 'uploading', engine: 'direct', progress: 0, loaded: 0, speed: 0 })
 
@@ -54,14 +66,16 @@ export const directUpload = async (options: UploadOptions): Promise<void> => {
   const fallbackURL = uploadInfo.fallback_url
   const fallbackMethod = uploadInfo.fallback_method || method
 
-  // If fallback_url is provided (e.g. ESA accelerated domain), automatically activate speed watchdog
-  const shouldEnableFallback = enableCdnFallback || Boolean(fallbackURL)
+  // Only monitor low speed when the backend supplied another upload channel.
+  const shouldEnableFallback = Boolean(fallbackURL)
 
   // Case 1: OSS Native Multipart Direct Upload (presigned parts array provided)
   if (uploadInfo.upload_id && uploadInfo.parts && uploadInfo.parts.length > 0) {
     await uploadMultipartDirect({
       file,
       dirPath,
+      fileName,
+      controlHeaders,
       uploadInfo,
       signal,
       onProgress,
@@ -433,6 +447,8 @@ async function uploadChunked(params: ChunkedUploadParams): Promise<void> {
 interface MultipartDirectUploadParams {
   file: File
   dirPath: string
+  fileName: string
+  controlHeaders: Record<string, string>
   uploadInfo: HttpDirectUploadInfo
   signal?: AbortSignal
   onProgress?: UploadOptions['onProgress']
@@ -446,6 +462,8 @@ async function uploadMultipartDirect(params: MultipartDirectUploadParams): Promi
   const {
     file,
     dirPath,
+    fileName,
+    controlHeaders,
     uploadInfo,
     signal,
     onProgress,
@@ -470,11 +488,18 @@ async function uploadMultipartDirect(params: MultipartDirectUploadParams): Promi
 
   const abortUploadOnServer = async () => {
     try {
-      await r.post('/fs/abort_direct_upload', {
-        path: dirPath,
-        file_name: file.name,
-        upload_id: uploadId,
-      })
+      const resp = await r.post(
+        '/fs/abort_direct_upload',
+        {
+          path: dirPath,
+          file_name: fileName,
+          upload_id: uploadId,
+        },
+        { headers: controlHeaders }
+      )
+      if (resp?.code !== 200) {
+        throw new Error(resp?.message || 'Failed to abort multipart upload')
+      }
     } catch (e) {
       console.warn('[DirectUpload] Failed to abort multipart upload on server:', e)
     }
@@ -658,16 +683,19 @@ async function uploadMultipartDirect(params: MultipartDirectUploadParams): Promi
 
   // Complete multipart upload on backend
   try {
-    await r.post(
+    const resp = await r.post(
       '/fs/complete_direct_upload',
       {
         path: dirPath,
-        file_name: file.name,
+        file_name: fileName,
         upload_id: uploadId,
         parts: completedParts,
       },
-      { signal }
+      { headers: controlHeaders, signal }
     )
+    if (resp?.code !== 200) {
+      throw new Error(resp?.message || 'Failed to complete multipart upload')
+    }
   } catch (completeErr: any) {
     if (signal?.aborted) {
       await abortUploadOnServer()

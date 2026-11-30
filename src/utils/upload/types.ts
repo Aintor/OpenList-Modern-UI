@@ -35,12 +35,8 @@ export interface UploadOptions {
   password?: string
   overwrite?: boolean
   asTask?: boolean
-  rapid?: boolean
-  directUploadTools?: string[]
-  multipartEnabled?: boolean
   multipartChunkSizeMB?: number
   chunkThreads?: number
-  enableCdnFallback?: boolean
   directFallbackMinSizeMB?: number
   directFallbackMinSpeedKB?: number
   directFallbackDurationSec?: number
