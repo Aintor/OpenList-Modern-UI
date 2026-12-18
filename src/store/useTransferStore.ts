@@ -63,6 +63,7 @@ export interface TransferTask {
   // Upload specific
   file?: File
   uploadEngine?: UploadEngineType
+  retryingParts?: number
   cancelSource?: CancelTokenSource
   // Download specific
   url?: string
@@ -1238,7 +1239,7 @@ async function executeUploadTask(task: TransferTask) {
   useTransferStore.setState((state) => ({
     tasks: state.tasks.map((t) =>
       t.id === task.id
-        ? { ...t, status: 'uploading', abortController, error: undefined }
+        ? { ...t, status: 'uploading', abortController, error: undefined, retryingParts: 0 }
         : t
     ),
   }))
@@ -1281,6 +1282,7 @@ async function executeUploadTask(task: TransferTask) {
                 status: (p.status as TransferStatus) || t.status,
                 phase: (p.status as TransferTask['phase']) || t.phase,
                 uploadEngine: p.engine || t.uploadEngine,
+                retryingParts: p.retryingParts ?? 0,
               }
         )
       },

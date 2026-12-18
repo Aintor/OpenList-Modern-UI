@@ -24,6 +24,7 @@ export interface UploadProgressUpdate {
   speed?: number
   status?: UploadStatus
   engine?: UploadEngineType
+  retryingParts?: number
   error?: string
 }
 

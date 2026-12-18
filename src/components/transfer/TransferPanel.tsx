@@ -494,7 +494,9 @@ const StandardTaskItem: React.FC<{
           {task.status === 'uploading' && (
             <>
               <span className="text-indigo-600 dark:text-indigo-400 font-semibold">
-                {t('home.transfer.uploading') || '上传中'}
+                {task.retryingParts
+                  ? t('home.transfer.retryingParts', { count: task.retryingParts })
+                  : t('home.transfer.uploading') || '上传中'}
               </span>
               {task.speed > 0 && (
                 <span className="font-mono tabular-nums text-slate-400">

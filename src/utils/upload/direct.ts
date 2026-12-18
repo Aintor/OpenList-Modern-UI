@@ -176,6 +176,26 @@ export const directUpload = async (options: UploadOptions): Promise<void> => {
   onProgress?.({ progress: 100, loaded: file.size, speed: 0, status: 'success' })
 }
 
+class TemporaryUploadError extends Error {}
+
+// Fast retries for brief interruptions, then give the gateway time to recover.
+const retryDelaysSec = [1, 2, 4, 10, 20, 40, 60]
+
+function waitForRetry(retry: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const cancel = () => {
+      clearTimeout(timer)
+      reject(new Error('Upload canceled'))
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', cancel)
+      resolve()
+    }, 1000 * retryDelaysSec[retry] * (1 + Math.random() * 0.15))
+    if (signal.aborted) cancel()
+    else signal.addEventListener('abort', cancel, { once: true })
+  })
+}
+
 interface UploadRequestParams {
   body: Blob
   uploadURL: string
@@ -222,12 +242,20 @@ function sendUploadRequest(params: UploadRequestParams): Promise<XMLHttpRequest>
 
     const onSignalAbort = () => fail(new Error('Upload canceled'))
     const onXhrAbort = () => fail(new Error('Upload canceled'), false)
-    const onError = () => fail(new Error('Direct upload network or CORS error'), false)
-    const onTimeout = () => fail(new Error('Direct upload timed out'), false)
-    const onLoadEnd = () => fail(new Error('Direct upload ended without a response'), false)
+    const onError = () => fail(new TemporaryUploadError('Upload network or CORS error'), false)
+    const onTimeout = () => fail(new TemporaryUploadError('Upload timed out'), false)
+    const onLoadEnd = () => fail(new TemporaryUploadError('Upload ended without a response'), false)
     const onUploadProgress = (event: ProgressEvent) => {
       if (settled || signal?.aborted) return
-      if (event.loaded > 0) clearTimeout(watchdogTimer)
+      if (event.loaded > 0) {
+        clearTimeout(watchdogTimer)
+        // A slow but advancing part should not hit a fixed total request timeout.
+        if (activeRequests) {
+          watchdogTimer = setTimeout(() => {
+            fail(new TemporaryUploadError('No upload progress or response for 120s'))
+          }, 120000)
+        }
+      }
       try {
         onProgress?.(Math.min(body.size, event.loaded))
       } catch (error) {
@@ -243,7 +271,10 @@ function sendUploadRequest(params: UploadRequestParams): Promise<XMLHttpRequest>
         cleanup()
         resolve(xhr)
       } else {
-        fail(new Error('Direct upload failed with status ' + xhr.status), false)
+        const requestId = xhr.getResponseHeader('x-oss-request-id')
+        const message = 'HTTP ' + xhr.status + (requestId ? ' (OSS request ID: ' + requestId + ')' : '')
+        const temporary = [0, 408, 429, 500, 502, 503, 504].includes(xhr.status)
+        fail(temporary ? new TemporaryUploadError(message) : new Error(message), false)
       }
     }
 
@@ -267,7 +298,7 @@ function sendUploadRequest(params: UploadRequestParams): Promise<XMLHttpRequest>
         Object.entries(headers).forEach(([name, value]) => xhr.setRequestHeader(name, value))
       }
       watchdogTimer = setTimeout(() => {
-        fail(new DirectUploadSlowError('Direct upload handshake timeout'))
+        fail(new TemporaryUploadError('Upload handshake timeout'))
       }, handshakeTimeoutMs)
       xhr.send(body)
     } catch (error) {
@@ -444,6 +475,7 @@ async function uploadMultipartDirect(params: MultipartDirectUploadParams): Promi
   const controller = new AbortController()
   const activeRequests = new Set<XMLHttpRequest>()
   const completedParts = new Map<number, DirectUploadPart>()
+  const retryingParts = new Set<number>()
   const loadedByPart = new Map<number, number>()
   const requestedThreads = Number.isFinite(chunkThreads) ? Math.floor(chunkThreads) : 5
   const concurrency = Math.min(parts.length, Math.max(1, requestedThreads))
@@ -476,7 +508,7 @@ async function uploadMultipartDirect(params: MultipartDirectUploadParams): Promi
     }
     onProgress?.({
       progress: file.size > 0 ? Math.min(99, Math.round(loaded / file.size * 100)) : 0,
-      loaded, speed, status: 'uploading', engine: 'direct',
+      loaded, speed, status: 'uploading', engine: 'direct', retryingParts: retryingParts.size,
     })
   }
 
@@ -526,24 +558,44 @@ async function uploadMultipartDirect(params: MultipartDirectUploadParams): Promi
         throw new Error('Direct chunk ' + part.part_number +
           ' succeeded but ETag response header is missing. Please ensure Bucket CORS exposes ETag header.')
       }
+      retryingParts.delete(part.part_number)
       loadedByPart.set(part.part_number, chunk.size)
       reportProgress()
       return etag
     }
 
-    // This local flag allows every already-running origin part its own ESA retry.
-    const usingFallback = useFallbackChannel && Boolean(part.fallback_url)
+    // Keep the same upload ID and part number so a retry replaces only this part.
+    let url = useFallbackChannel && part.fallback_url ? part.fallback_url : part.upload_url
+    let retries = 0
+    let attempts = 0
     let etag: string
-    try {
-      etag = await attempt(
-        usingFallback ? part.fallback_url! : part.upload_url,
-        enableCdnFallback && Boolean(part.fallback_url) && !usingFallback
-      )
-    } catch (error) {
+    while (true) {
       throwIfStopped()
-      if (usingFallback || !part.fallback_url) throw error
-      useFallbackChannel = true
-      etag = await attempt(part.fallback_url, false)
+      attempts++
+      const canSwitch = Boolean(part.fallback_url && url !== part.fallback_url)
+      try {
+        etag = await attempt(url, enableCdnFallback && canSwitch)
+        break
+      } catch (error) {
+        throwIfStopped()
+        loadedByPart.delete(part.part_number)
+        reportProgress()
+        if (canSwitch && part.fallback_url) {
+          useFallbackChannel = true
+          url = part.fallback_url
+          continue
+        }
+        if (error instanceof TemporaryUploadError && retries < retryDelaysSec.length) {
+          retryingParts.add(part.part_number)
+          if (activeRequests.size === 0) speed = 0
+          reportProgress()
+          await waitForRetry(retries++, controller.signal)
+          continue
+        }
+        const host = new URL(url, window.location.href).host
+        const reason = error instanceof Error ? error.message : String(error)
+        throw new Error(`${reason} · Part ${part.part_number}/${parts.length} · ${host} · ${attempts} ${attempts === 1 ? 'attempt' : 'attempts'}`)
+      }
     }
     throwIfStopped()
     completedParts.set(part.part_number, { part_number: part.part_number, etag })

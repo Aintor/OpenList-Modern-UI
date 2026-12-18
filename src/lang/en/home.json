@@ -343,6 +343,7 @@
     "upload_chunk_threads": "Upload Chunk Threads",
     "download_chunk_threads": "Download Chunk Threads",
     "downloading": "Downloading",
+    "retryingParts": "Retrying parts ({{count}})",
     "uploading": "Uploading",
     "packaging": "Generating ZIP...",
     "scanning": "Scanning folders...",

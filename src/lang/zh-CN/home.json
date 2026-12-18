@@ -343,6 +343,7 @@
     "upload_chunk_threads": "直连/分片上传线程",
     "download_chunk_threads": "直连下载切片线程",
     "downloading": "下载中",
+    "retryingParts": "正在重试 {{count}} 个分片",
     "uploading": "上传中",
     "packaging": "正在生成 ZIP...",
     "scanning": "扫描目录中...",
